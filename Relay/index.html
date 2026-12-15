@@ -1,0 +1,123 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Voice Link</title>
+<style>
+  :root{color-scheme:dark light;--bg:#101418;--fg:#e8edf2;--card:#1b222a;--acc:#4aa3ff;--bad:#e5484d}
+  @media (prefers-color-scheme:light){:root{--bg:#f4f6f8;--fg:#14181c;--card:#fff}}
+  body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;background:var(--bg);color:var(--fg);font:16px system-ui,sans-serif}
+  h1{font-size:44px;margin:0}
+  #st{opacity:.8;min-height:1.4em}
+  button{width:260px;padding:16px;border:0;border-radius:14px;background:var(--card);color:var(--fg);font-size:17px;touch-action:none;user-select:none}
+  button.p{background:var(--acc);color:#fff}
+  button.d{background:var(--bad);color:#fff}
+  button:disabled{opacity:.4}
+</style>
+</head>
+<body>
+<h1>🤖</h1>
+<div id="st">Ready</div>
+<button id="call" class="p">Call</button>
+<button id="hang" class="d" disabled>Hang up</button>
+<button id="mute" disabled>Mute</button>
+<button id="vn">Hold to record voice note</button>
+<script>
+const SR = 16000;
+const room = new URLSearchParams(location.search).get('room') || '';
+const $ = id => document.getElementById(id);
+const setSt = t => $('st').textContent = t;
+let ctx, stream, src, proc, ws, inCall = false, peer = false, started = false, muted = false;
+let recording = false, vnChunks = [], nextT = 0;
+if (!room) setSt('Missing room key in link');
+
+async function initAudio() {
+  if (ctx) return;
+  try { ctx = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: SR }); }
+  catch { ctx = new (window.AudioContext || window.webkitAudioContext)(); }
+  stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+  src = ctx.createMediaStreamSource(stream);
+  proc = ctx.createScriptProcessor(1024, 1, 1);
+  const zero = ctx.createGain(); zero.gain.value = 0;
+  src.connect(proc); proc.connect(zero); zero.connect(ctx.destination);
+  proc.onaudioprocess = e => {
+    const pcm = toPcm16(e.inputBuffer.getChannelData(0), ctx.sampleRate);
+    if (inCall && !muted && peer && ws && ws.readyState === 1) ws.send(pcm.buffer);
+    if (recording) vnChunks.push(pcm);
+  };
+}
+function toPcm16(f, rate) {
+  const ratio = rate / SR, n = Math.floor(f.length / ratio), out = new Int16Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = i * ratio, i0 = Math.floor(p), i1 = Math.min(i0 + 1, f.length - 1), fr = p - i0;
+    const s = Math.max(-1, Math.min(1, f[i0] * (1 - fr) + f[i1] * fr));
+    out[i] = s < 0 ? s * 32768 : s * 32767;
+  }
+  return out;
+}
+function play(buf) {
+  const i16 = new Int16Array(buf, 0, buf.byteLength >> 1), f = new Float32Array(i16.length);
+  for (let i = 0; i < i16.length; i++) f[i] = i16[i] / 32768;
+  const ab = ctx.createBuffer(1, f.length, SR); ab.copyToChannel(f, 0);
+  const s = ctx.createBufferSource(); s.buffer = ab; s.connect(ctx.destination);
+  const now = ctx.currentTime;
+  if (nextT < now + 0.03) nextT = now + 0.12;       // jitter buffer
+  s.start(nextT); nextT += ab.duration;
+}
+function ui(on) { $('call').disabled = on; $('hang').disabled = !on; $('mute').disabled = !on; }
+
+$('call').onclick = async () => {
+  if (!room) return;
+  try { await initAudio(); await ctx.resume(); } catch { setSt('Microphone permission needed'); return; }
+  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+  ws = new WebSocket(`${proto}://${location.host}/ws?role=web&room=${encodeURIComponent(room)}`);
+  ws.binaryType = 'arraybuffer'; started = false; peer = false;
+  ws.onopen = () => { inCall = true; ui(true); setSt('Calling...'); ws.send(JSON.stringify({ t: 'ring' })); };
+  ws.onmessage = ev => {
+    if (typeof ev.data === 'string') {
+      const m = JSON.parse(ev.data);
+      if (m.t === 'peer') {
+        peer = !!m.n;
+        if (peer) { started = true; setSt('Connected'); }
+        else if (started) hang('Call ended'); else setSt('Calling...');
+      }
+      return;
+    }
+    play(ev.data);
+  };
+  ws.onclose = () => { if (inCall) hang('Disconnected'); };
+};
+function hang(msg) {
+  inCall = false; peer = false; started = false; ui(false); setSt(msg || 'Ready');
+  if (ws) { try { ws.close(); } catch {} ws = null; }
+}
+$('hang').onclick = () => hang('Call ended');
+$('mute').onclick = () => { muted = !muted; $('mute').textContent = muted ? 'Unmute' : 'Mute'; };
+
+// ---- voice note (hold to record, release to send) ----
+async function vnStart(e) {
+  e.preventDefault();
+  if (!room || recording) return;
+  try { await initAudio(); await ctx.resume(); } catch { setSt('Microphone permission needed'); return; }
+  vnChunks = []; recording = true; $('vn').textContent = 'Recording... release to send';
+}
+async function vnStop() {
+  if (!recording) return;
+  recording = false; $('vn').textContent = 'Hold to record voice note';
+  const total = vnChunks.reduce((a, c) => a + c.length, 0);
+  if (total < SR * 0.6) { setSt('Too short'); return; }
+  const cap = Math.min(total, SR * 30), out = new Int16Array(cap); let o = 0;
+  for (const c of vnChunks) { const n = Math.min(c.length, cap - o); out.set(c.subarray(0, n), o); o += n; if (o >= cap) break; }
+  setSt('Sending...');
+  try {
+    const r = await fetch('/vn?room=' + encodeURIComponent(room), { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: out.buffer });
+    setSt(r.ok ? 'Voice note delivered' : 'Upload failed');
+  } catch { setSt('Upload failed'); }
+}
+const vb = $('vn');
+vb.addEventListener('pointerdown', vnStart);
+['pointerup', 'pointercancel', 'pointerleave'].forEach(t => vb.addEventListener(t, vnStop));
+</script>
+</body>
+  </html>
